@@ -4069,15 +4069,39 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	bool can_swap = !page_is_file_cache(pvmw->page);
 	struct mem_cgroup *memcg = page_memcg(pvmw->page);
 	struct pglist_data *pgdat = page_pgdat(pvmw->page);
-	struct lruvec *lruvec = mem_cgroup_lruvec(pgdat, memcg);
-	DEFINE_MAX_SEQ(lruvec);
-	int old_gen, new_gen = lru_gen_from_seq(max_seq), type;
+	struct lruvec *lruvec;
+	unsigned long max_seq;
+	int old_gen, new_gen, type;
 
 	lockdep_assert_held(pvmw->ptl);
 	VM_BUG_ON_PAGE(PageLRU(pvmw->page), pvmw->page);
 
 	if (spin_is_contended(pvmw->ptl))
 		return;
+
+	/* exclude special VMAs containing anonymous pages from COW */
+	if (pvmw->vma->vm_flags & VM_SPECIAL)
+		return;
+
+	/*
+	 * The page can race with memcg teardown/uncharge during OOM reaping,
+	 * leaving page_memcg() NULL; mem_cgroup_lruvec() does not guard a NULL
+	 * memcg and would dereference NULL+nodeinfo. Bail out instead of faulting.
+	 */
+	if (!mem_cgroup_disabled() && !memcg)
+		return;
+
+	/*
+	 * page_update_gen() and the fallback activation path both require a
+	 * stable page_memcg(). Take this lock before clearing any accessed bits
+	 * so concurrent account migration does not discard hot-page evidence.
+	 */
+	if (!mem_cgroup_trylock_pages(memcg))
+		return;
+
+	lruvec = mem_cgroup_lruvec(pgdat, memcg);
+	max_seq = READ_ONCE(lruvec->lrugen.max_seq);
+	new_gen = lru_gen_from_seq(max_seq);
 
 	start = max(pvmw->address & PMD_MASK, pvmw->vma->vm_start);
 	end = min(pvmw->address | ~PMD_MASK, pvmw->vma->vm_end - 1) + 1;
@@ -4166,12 +4190,9 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 			page_clear_lru_refs(page);
 			activate_page(page);
 		}
+		mem_cgroup_unlock_pages();
 		return;
 	}
-
-	/* page_update_gen() requires stable page_memcg() */
-	if (!mem_cgroup_trylock_pages(memcg))
-		return;
 
 	if (!walk) {
 		spin_lock_irq(&pgdat->lru_lock);
