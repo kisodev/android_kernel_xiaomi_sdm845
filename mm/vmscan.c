@@ -3725,17 +3725,32 @@ next:
 	return success;
 }
 
-static void inc_max_seq(struct lruvec *lruvec, bool can_swap, bool full_scan)
+static bool inc_max_seq(struct lruvec *lruvec, unsigned long max_seq,
+			bool can_swap, bool full_scan)
 {
+	bool success = true;
 	int prev, next;
 	int type, zone;
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 
 restart:
+	/*
+	 * Aging is prepared without the LRU lock.  A second aging caller (or a
+	 * forced debugfs scan) can advance max_seq while inc_min_seq() yields.
+	 * Never update compatibility LRU sizes for a generation other than the
+	 * one whose page tables this caller just walked.
+	 */
+	if (max_seq != READ_ONCE(lrugen->max_seq))
+		return false;
+
 	spin_lock_irq(&pgdat->lru_lock);
 
 	VM_BUG_ON(!seq_is_valid(lruvec));
+	if (max_seq != READ_ONCE(lrugen->max_seq)) {
+		success = false;
+		goto unlock;
+	}
 
 	for (type = ANON_AND_FILE - 1; type >= 0; type--) {
 		if (get_nr_gens(lruvec, type) != MAX_NR_GENS)
@@ -3784,7 +3799,9 @@ restart:
 	/* make sure preceding modifications appear */
 	smp_store_release(&lrugen->max_seq, lrugen->max_seq + 1);
 
+unlock:
 	spin_unlock_irq(&pgdat->lru_lock);
+	return success;
 }
 
 static bool try_to_inc_max_seq(struct lruvec *lruvec, unsigned long max_seq,
@@ -3830,8 +3847,9 @@ static bool try_to_inc_max_seq(struct lruvec *lruvec, unsigned long max_seq,
 done:
 	if (success) {
 		VM_BUG_ON(max_seq != READ_ONCE(lrugen->max_seq));
-		inc_max_seq(lruvec, can_swap, full_scan);
-		wakeup_flusher_threads(WB_REASON_VMSCAN);
+		success = inc_max_seq(lruvec, max_seq, can_swap, full_scan);
+		if (success)
+			wakeup_flusher_threads(WB_REASON_VMSCAN);
 	}
 
 	return success;
@@ -4007,6 +4025,7 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	struct lru_gen_mm_walk *walk;
 	int young = 0;
 	unsigned long bitmap[BITS_TO_LONGS(MIN_LRU_BATCH)] = {};
+	bool can_swap = !page_is_file_cache(pvmw->page);
 	struct mem_cgroup *memcg = page_memcg(pvmw->page);
 	struct pglist_data *pgdat = page_pgdat(pvmw->page);
 	struct lruvec *lruvec = mem_cgroup_lruvec(pgdat, memcg);
@@ -4061,6 +4080,16 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 			continue;
 
 		if (page_memcg_rcu(page) != memcg)
+			continue;
+
+		/*
+		 * A file VMA can contain anonymous COW pages.  When the
+		 * eviction walk cannot swap, promoting those pages here would
+		 * clear their young bits without making them reclaimable.  The
+		 * surrounding rmap walk's page type is the authoritative
+		 * can_swap decision; walk->can_swap may describe another type.
+		 */
+		if (!page_is_file_cache(page) && !can_swap)
 			continue;
 
 		if (!ptep_test_and_clear_young(pvmw->vma, addr, pte + i))
