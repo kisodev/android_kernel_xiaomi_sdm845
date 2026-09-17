@@ -3286,6 +3286,7 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
 	pte_t *pte;
 	spinlock_t *ptl;
 	unsigned long addr;
+	DECLARE_BITMAP(promote, PTRS_PER_PTE) = {};
 	int total = 0;
 	int young = 0;
 	struct lru_gen_mm_walk *priv = walk->private;
@@ -3348,13 +3349,33 @@ restart:
 		    !(PageAnon(page) && PageSwapBacked(page) && !PageSwapCache(page)))
 			set_page_dirty(page);
 
-		old_gen = page_update_gen(page, new_gen, &type);
-		if (old_gen >= 0 && old_gen != new_gen)
-			update_batch_size(priv, page, old_gen, new_gen, type);
+		__set_bit(i, promote);
 	}
 
 	if (i < PTRS_PER_PTE && get_next_vma(walk, PMD_MASK, PAGE_SIZE, &start, &end))
 		goto restart;
+
+	/* Commit flags and generation counters atomically under pgdat->lru_lock. */
+	if (!bitmap_empty(promote, PTRS_PER_PTE)) {
+		spin_lock_irq(&pgdat->lru_lock);
+		new_gen = lru_gen_from_seq(priv->lruvec->lrugen.max_seq);
+
+		for_each_set_bit(i, promote, PTRS_PER_PTE) {
+			struct page *page = compound_head(pte_page(pte[i]));
+
+			if (page_memcg_rcu(page) != memcg)
+				continue;
+
+			old_gen = page_update_gen(page, new_gen, &type);
+			if (old_gen >= 0 && old_gen != new_gen) {
+				lru_gen_update_size(priv->lruvec, page, old_gen,
+						    new_gen, type);
+				priv->batched++;
+			}
+		}
+
+		spin_unlock_irq(&pgdat->lru_lock);
+	}
 
 	pte_unmap(pte);
 
@@ -4194,10 +4215,9 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 		return;
 	}
 
-	if (!walk) {
-		spin_lock_irq(&pgdat->lru_lock);
-		new_gen = lru_gen_from_seq(lruvec->lrugen.max_seq);
-	}
+	/* Commit rmap promotions directly under pgdat->lru_lock on 4.19. */
+	spin_lock_irq(&pgdat->lru_lock);
+	new_gen = lru_gen_from_seq(lruvec->lrugen.max_seq);
 
 	for_each_set_bit(i, bitmap, MIN_LRU_BATCH) {
 		page = compound_head(pte_page(pte[i]));
@@ -4208,15 +4228,10 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 		if (old_gen < 0 || old_gen == new_gen)
 			continue;
 
-		if (walk)
-			update_batch_size(walk, page, old_gen, new_gen, type);
-		else
-			/* page_update_gen() ran before lru_lock; keep its CAS type. */
-			lru_gen_update_size(lruvec, page, old_gen, new_gen, type);
+		lru_gen_update_size(lruvec, page, old_gen, new_gen, type);
 	}
 
-	if (!walk)
-		spin_unlock_irq(&pgdat->lru_lock);
+	spin_unlock_irq(&pgdat->lru_lock);
 
 	mem_cgroup_unlock_pages();
 }
