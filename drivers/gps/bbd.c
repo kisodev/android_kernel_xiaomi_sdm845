@@ -767,12 +767,12 @@ static int bbd_notifier(struct notifier_block *nb,
 	pm_message_t state = {0};
 		switch (event) {
 		case PM_SUSPEND_PREPARE:
-			printk("%s going to sleep", __func__);
+			pr_debug("%s going to sleep\n", __func__);
 			state.event = event;
 			bbd_suspend(state);
 			break;
 		case PM_POST_SUSPEND:
-			printk("%s waking up", __func__);
+			pr_debug("%s waking up\n", __func__);
 			bbd_resume();
 			break;
 	}
