@@ -2237,7 +2237,7 @@ static int fts_secure_stop(struct fts_ts_info *info, bool block)
 	struct fts_secure_info *scr_info = info->secure_info;
 
 	if (atomic_read(&scr_info->st_enabled) == 0) {
-		pr_err("%s: secure touch is already disabled\n", __func__);
+		pr_debug("%s: secure touch is already disabled\n", __func__);
 		return OK;
 	}
 
