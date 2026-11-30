@@ -1495,7 +1495,7 @@ static int nfc_parse_dt(struct device *dev, struct nqx_platform_data *pdata)
 			(u32 *) pdata->vdd_levels,
 			ARRAY_SIZE(pdata->vdd_levels));
 	if (r) {
-		dev_err(dev, "error reading NFC VDDIO min and max value\n");
+		dev_dbg(dev, "error reading NFC VDDIO min and max value\n");
 		// set default as per datasheet
 		pdata->vdd_levels[0] = NFC_VDDIO_MIN;
 		pdata->vdd_levels[1] = NFC_VDDIO_MAX;
@@ -1504,7 +1504,7 @@ static int nfc_parse_dt(struct device *dev, struct nqx_platform_data *pdata)
 	// optional property
 	r = of_property_read_u32(np, NFC_LDO_CUR_DT_NAME, &pdata->max_current);
 	if (r) {
-		dev_err(dev, "error reading NFC current value\n");
+		dev_dbg(dev, "error reading NFC current value\n");
 		// set default as per datasheet
 		pdata->max_current = NFC_CURRENT_MAX;
 	}
