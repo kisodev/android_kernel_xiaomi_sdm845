@@ -3168,6 +3168,7 @@ static int page_inc_gen(struct lruvec *lruvec, struct page *page, bool reclaimin
 	return new_gen;
 }
 
+#if defined(CONFIG_TRANSPARENT_HUGEPAGE) || defined(CONFIG_ARCH_HAS_NONLEAF_PMD_YOUNG)
 static void update_batch_size(struct lru_gen_mm_walk *walk, struct page *page,
 			      int old_gen, int new_gen, int type)
 {
@@ -3182,6 +3183,7 @@ static void update_batch_size(struct lru_gen_mm_walk *walk, struct page *page,
 	walk->nr_pages[old_gen][type][zone] -= delta;
 	walk->nr_pages[new_gen][type][zone] += delta;
 }
+#endif
 
 static void reset_batch_size(struct lruvec *lruvec, struct lru_gen_mm_walk *walk)
 {
@@ -3508,6 +3510,8 @@ restart:
 	vma = walk->vma;
 	i = (start >> PMD_SHIFT) & (PTRS_PER_PMD - 1);
 	for (addr = start; addr != end; i++, addr = next) {
+		pmd_t val;
+
 		/*
 		 * A PUD spans 1 GiB on arm64.  If its PMDs contain no young
 		 * entries, the page-table batch counter alone may never trip.  Do
@@ -3521,7 +3525,7 @@ restart:
 			return true;
 		}
 
-		pmd_t val = pmd_read_atomic(pmd + i);
+		val = pmd_read_atomic(pmd + i);
 
 		/* for pmd_read_atomic() */
 		barrier();
