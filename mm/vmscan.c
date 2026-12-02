@@ -2961,14 +2961,13 @@ static bool iterate_mm_list(struct lruvec *lruvec, struct lru_gen_mm_walk *walk,
 			mm = NULL;
 	} while (!mm);
 done:
+	if (mm && first)
+		reset_bloom_filter(lruvec, walk->max_seq + 1);
 
 	if (*iter || last)
 		reset_mm_stats(lruvec, walk, last);
 
 	spin_unlock(&mm_list->lock);
-
-	if (mm && first)
-		reset_bloom_filter(lruvec, walk->max_seq + 1);
 
 	if (*iter)
 		mmput_async(*iter);
@@ -3575,12 +3574,17 @@ restart:
 		priv->mm_stats[MM_PMD_FOUND]++;
 
 		if (!walk_pte_range(&val, addr, next, walk))
-			continue;
+			goto next_vma;
 
 		priv->mm_stats[MM_PMD_ADDED]++;
 
 		/* carry over to the next generation */
 		update_bloom_filter(priv->lruvec, priv->max_seq + 1, pmd + i);
+next_vma:
+		if (walk->vma && walk->vma != vma) {
+			walk_pmd_range_locked(pud, -1, vma, walk, &pos);
+			vma = walk->vma;
+		}
 
 	}
 
@@ -3682,8 +3686,8 @@ static void walk_mm(struct lruvec *lruvec, struct mm_struct *mm, struct lru_gen_
 			}
 		}
 
-		cond_resched();
 		mem_cgroup_unlock_pages();
+		cond_resched();
 
 	} while (err == -EAGAIN && walk->next_addr && !mm_is_oom_victim(mm));
 }
@@ -3978,7 +3982,7 @@ static long get_nr_evictable(struct lruvec *lruvec, unsigned long max_seq,
 	return total > 0 ? total : 0;
 }
 
-static bool age_lruvec(struct lruvec *lruvec, struct scan_control *sc,
+static void age_lruvec(struct lruvec *lruvec, struct scan_control *sc,
 		       unsigned long min_ttl)
 {
 	bool need_aging;
@@ -3994,15 +3998,15 @@ static bool age_lruvec(struct lruvec *lruvec, struct scan_control *sc,
 		unsigned long birth = READ_ONCE(lruvec->lrugen.timestamps[gen]);
 
 		if (time_is_after_jiffies(birth + min_ttl))
-			return false;
+			return;
 	}
 
 	if (prot == MEMCG_PROT_MIN)
-		return false;
+		return;
 
 	nr_to_scan = get_nr_evictable(lruvec, max_seq, min_seq, swappiness, &need_aging);
 	if (!nr_to_scan)
-		return false;
+		return;
 
 	nr_to_scan >>= sc->priority;
 
@@ -4011,8 +4015,6 @@ static bool age_lruvec(struct lruvec *lruvec, struct scan_control *sc,
 
 	if (nr_to_scan && need_aging && (prot != MEMCG_PROT_LOW || sc->memcg_low_reclaim))
 		try_to_inc_max_seq(lruvec, max_seq, sc, swappiness, false);
-
-	return true;
 }
 
 /* to protect the working set of the last N jiffies */
@@ -4021,7 +4023,6 @@ static unsigned long lru_gen_min_ttl __read_mostly;
 static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 {
 	struct mem_cgroup *memcg;
-	bool success = false;
 	unsigned long min_ttl = READ_ONCE(lru_gen_min_ttl);
 
 	VM_BUG_ON(!current_is_kswapd());
@@ -4042,35 +4043,14 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 	sc->memcgs_need_swapping = true;
 	sc->memcgs_avoid_swapping = true;
 
-	current->reclaim_state->mm_walk = &pgdat->mm_walk;
-
 	memcg = mem_cgroup_iter(NULL, NULL, NULL);
 	do {
 		struct lruvec *lruvec = mem_cgroup_lruvec(pgdat, memcg);
 
-		if (age_lruvec(lruvec, sc, min_ttl))
-			success = true;
+		age_lruvec(lruvec, sc, min_ttl);
 
 		cond_resched();
 	} while ((memcg = mem_cgroup_iter(NULL, memcg, NULL)));
-
-	current->reclaim_state->mm_walk = NULL;
-
-	/*
-	 * The main goal is to OOM kill if every generation from all memcgs is
-	 * younger than min_ttl. However, another theoretical possibility is all
-	 * memcgs are either below min or empty.
-	 */
-	if (!success && !sc->order && mutex_trylock(&oom_lock)) {
-		struct oom_control oc = {
-			.gfp_mask = sc->gfp_mask,
-			.order = sc->order,
-		};
-
-		out_of_memory(&oc);
-
-		mutex_unlock(&oom_lock);
-	}
 }
 
 /*
@@ -4212,6 +4192,9 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	if (!walk && bitmap_weight(bitmap, MIN_LRU_BATCH) < PAGEVEC_SIZE) {
 		for_each_set_bit(i, bitmap, MIN_LRU_BATCH) {
 			page = compound_head(pte_page(pte[i]));
+			if (!PageLRU(page) || PageActive(page) ||
+			    PageUnevictable(page))
+				continue;
 			page_clear_lru_refs(page);
 			activate_page(page);
 		}
@@ -4680,9 +4663,9 @@ static bool should_abort_lru_gen_reclaim(struct pglist_data *pgdat,
 	if (!current_is_kswapd() && fatal_signal_pending(current))
 		return true;
 
-	/* The target is global across lruvecs, not per memcg. */
-	if (sc->nr_reclaimed >=
-	    max(sc->nr_to_reclaim, compact_gap(sc->order)))
+	/* Direct reclaim stops at target; kswapd accumulates sc->nr_reclaimed across passes. */
+	if (!current_is_kswapd() &&
+	    sc->nr_reclaimed >= max(sc->nr_to_reclaim, compact_gap(sc->order)))
 		return true;
 
 	/* High-watermark stopping is for order-0 kswapd, not compaction. */
@@ -4722,15 +4705,11 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 	bool need_aging = false;
 	bool swapped = false;
 	unsigned long reclaimed = sc->nr_reclaimed;
-	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 	DEFINE_MAX_SEQ(lruvec);
 
 	lru_add_drain();
 
 	blk_start_plug(&plug);
-
-	if (current_is_kswapd())
-		current->reclaim_state->mm_walk = &pgdat->mm_walk;
 
 	while (true) {
 		int delta;
@@ -4771,9 +4750,6 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 	if (!swapped)
 		sc->memcgs_need_swapping = false;
 done:
-	if (current_is_kswapd())
-		current->reclaim_state->mm_walk = NULL;
-
 	blk_finish_plug(&plug);
 }
 
@@ -5474,8 +5450,10 @@ static void shrink_node_memcg(struct pglist_data *pgdat, struct mem_cgroup *memc
 
 	if (lru_gen_enabled() || lru_gen_switching()) {
 		lru_gen_shrink_lruvec(lruvec, sc);
-		if (!lru_gen_switching())
+		if (!lru_gen_switching()) {
+			*lru_pages = 0;
 			return;
+		}
 	}
 
 	get_scan_count(lruvec, memcg, sc, nr, lru_pages);
@@ -5685,6 +5663,8 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 		};
 		unsigned long node_lru_pages = 0;
 		struct mem_cgroup *memcg;
+		bool shrunk_root = false;
+		bool aborted = false;
 
 		memset(&sc->nr, 0, sizeof(sc->nr));
 
@@ -5734,6 +5714,9 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 			shrink_node_memcg(pgdat, memcg, sc, &lru_pages);
 			node_lru_pages += lru_pages;
 
+			if (!memcg || mem_cgroup_is_root(memcg))
+				shrunk_root = true;
+
 			shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
 					sc->priority);
 
@@ -5750,6 +5733,7 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 			 */
 			if (lru_gen_enabled() && !lru_gen_switching() &&
 			    should_abort_lru_gen_reclaim(pgdat, sc)) {
+				aborted = true;
 				mem_cgroup_iter_break(root, memcg);
 				break;
 			}
@@ -5770,6 +5754,12 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 				break;
 			}
 		} while ((memcg = mem_cgroup_iter(root, memcg, &reclaim)));
+
+#ifdef CONFIG_MEMCG
+		if (aborted && !shrunk_root && global_reclaim(sc))
+			shrink_slab(sc->gfp_mask, pgdat->node_id,
+				    root_mem_cgroup, sc->priority);
+#endif
 
 		/*
 		 * Record the subtree's reclaim efficiency. The reclaimed
@@ -6871,8 +6861,14 @@ static int kswapd(void *p)
 	pg_data_t *pgdat = (pg_data_t*)p;
 	struct task_struct *tsk = current;
 
+#ifdef CONFIG_LRU_GEN
+	struct lru_gen_mm_walk mm_walk = {};
+#endif
 	struct reclaim_state reclaim_state = {
 		.reclaimed_slab = 0,
+#ifdef CONFIG_LRU_GEN
+		.mm_walk = &mm_walk,
+#endif
 	};
 	const struct cpumask *cpumask = cpumask_of_node(pgdat->node_id);
 
