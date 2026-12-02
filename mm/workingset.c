@@ -220,12 +220,13 @@ void *lru_gen_eviction(struct page *page)
 	int hist, tier;
 	unsigned long token;
 	unsigned long min_seq;
+	unsigned long flags = READ_ONCE(page->flags);
 	struct lruvec *lruvec;
 	struct lru_gen_struct *lrugen;
 	int type = page_is_file_cache(page);
-	int refs = page_lru_refs(page);
+	int refs = (flags & LRU_REFS_MASK) >> LRU_REFS_PGOFF;
 	int delta = hpage_nr_pages(page);
-	bool workingset = PageWorkingset(page);
+	bool workingset = flags & BIT(PG_workingset);
 	struct mem_cgroup *memcg = page_memcg(page);
 	struct pglist_data *pgdat = page_pgdat(page);
 
@@ -270,10 +271,15 @@ void lru_gen_refault(struct page *page, void *shadow)
 
 	rcu_read_lock();
 	memcg = page_memcg_rcu(page);
-	if (!mem_cgroup_disabled() && !memcg)
-		goto unlock;
-	if (memcg_id != mem_cgroup_id(memcg))
-		goto unlock;
+	if (memcg) {
+		if (memcg_id != mem_cgroup_id(memcg))
+			goto unlock;
+	} else if (!mem_cgroup_disabled()) {
+		/* Swap-in and readahead pages are charged after refault accounting on 4.19. */
+		memcg = mem_cgroup_from_id(memcg_id);
+		if (!memcg)
+			goto unlock;
+	}
 
 	token >>= LRU_REFS_WIDTH;
 	lruvec = mem_cgroup_lruvec(pgdat, memcg);
