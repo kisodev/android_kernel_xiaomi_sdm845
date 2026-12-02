@@ -273,17 +273,18 @@ void clear_shadow_from_swap_cache(int type, unsigned long begin,
 
 	for (;;) {
 		void *old;
+		unsigned long flags;
 		swp_entry_t entry = swp_entry(type, curr);
 		struct address_space *address_space = swap_address_space(entry);
 		XA_STATE(xas, &address_space->i_pages, curr);
 
-		xa_lock_irq(&address_space->i_pages);
+		xa_lock_irqsave(&address_space->i_pages, flags);
 		xas_for_each(&xas, old, end) {
 			if (!xa_is_value(old))
 				continue;
 			xas_store(&xas, NULL);
 		}
-		xa_unlock_irq(&address_space->i_pages);
+		xa_unlock_irqrestore(&address_space->i_pages, flags);
 
 		/* search the next swapcache until we meet end */
 		curr >>= SWAP_ADDRESS_SPACE_SHIFT;
@@ -649,12 +650,16 @@ int init_swap_address_space(unsigned int type, unsigned long nr_pages)
 
 void exit_swap_address_space(unsigned int type)
 {
+	unsigned int i, nr;
 	struct address_space *spaces;
 
 	spaces = swapper_spaces[type];
+	nr = nr_swapper_spaces[type];
 	nr_swapper_spaces[type] = 0;
 	rcu_assign_pointer(swapper_spaces[type], NULL);
 	synchronize_rcu();
+	for (i = 0; i < nr; i++)
+		xa_destroy(&spaces[i].i_pages);
 	kvfree(spaces);
 }
 
